@@ -1,0 +1,816 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1.0"/>
+<title>LeKise Development — Project Status Dashboard</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/xlsx/dist/xlsx.full.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;600;700&display=swap" rel="stylesheet"/>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+html,body,#root{height:100%;width:100%}
+body{font-family:'Sarabun','Noto Sans Thai',sans-serif;background:#f4f6f8}
+::-webkit-scrollbar{width:5px;height:5px}
+::-webkit-scrollbar-track{background:#f0f0f0}
+::-webkit-scrollbar-thumb{background:#bbb;border-radius:3px}
+.hrow:hover{background:#dbeafe!important;cursor:pointer}
+.nbtn{transition:background .15s}
+.nbtn:hover{background:rgba(255,255,255,.2)!important}
+.tag{display:inline-block;padding:2px 8px;border-radius:4px;font-size:10px;font-weight:700;color:#fff;white-space:nowrap}
+.info-box{background:#3f7ec5;color:#fff;border-radius:8px;padding:13px 16px;margin-bottom:8px}
+.info-box .lb{font-size:10px;opacity:.75;margin-bottom:3px}
+.info-box .vl{font-size:14px;font-weight:700}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useMemo,useCallback}=React;
+
+/* ── helpers ── */
+const fmt=n=>(isNaN(n)||n==null)?"0.00":new Intl.NumberFormat("th-TH",{minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
+const pct=n=>isNaN(n)||!n?"0.00%":n.toFixed(2)+"%";
+const today=()=>{const d=new Date();return`${d.getDate()}/${String(d.getMonth()+1).padStart(2,"0")}/${d.getFullYear()+543}`};
+
+/* ══════════ ACCOUNT CODE MAPPING ══════════
+   PROJECT accounts
+   ──────────────────────────────────────── */
+const REV    = new Set([410110000,410150000]);                         // รายได้จากโครงการ (AR only)
+const DC     = new Set([591110000,591120000,591130000]);               // ค่าแรง+ค่าของ ผรม.
+const PE     = new Set([592101000,592104000,600001600,620500000,      // ค่าใช้จ่ายโครงการ
+  630200000,630300000,640650000,680700000,680900100,681200000,
+  682100000,682200000,682400000,682500100,682500110,682600300,
+  682900000,689030000,689040000]);
+const LG     = new Set([786000000,782300000]);                        // ค่าธรรมเนียม LG/โอนเงิน
+const PINT   = new Set([830200300]);                                   // ดอกเบี้ย (project share)
+const INS    = new Set([750400200]);                                   // ประกันก่อสร้าง
+const CTR    = new Set([785000300]);                                   // ค่าใช้จ่ายส่วนกลาง 3%
+const PMCOST = new Set([785000400]);                                   // ค่าบริหารโครงการ
+
+/* CENTER accounts */
+const CREV  = new Set([410110000,420100000,420250000,420260200,
+  420500000,420650000,420690300]);                                     // รายได้ส่วนกลาง
+const CSAL  = new Set([710100000,710400000,710500000,710700000,       // เงินเดือน/สวัสดิการ
+  710900000,711100000,711600000,711700000,711800000,
+  711900000,711900001,711900002]);
+const COP   = new Set([720100000,720300000,720400000,720500000,       // คชจ ส่วนกลาง - ดำเนินงาน
+  720600000,730100000,730200000,730300000,730400000,740100000,
+  750100000,750200000,760100000,760200000,770100000,770200000,
+  770600000,770900000,770910000,780500200,780700100,780700101,
+  780900100,781000000,781100000,781310100,781320200,781320300,
+  781500000,781700000,781800000,782200000,782200100,782300000,
+  782300100,782300200,782400100,782800000,783100000,783200000,
+  783200100,783300000,783500000,783800000,783900000,784200100,
+  784200200,784200400,784200500,784400000,785000000,785000500,
+  787000000,791000100]);
+const CLOAN = new Set([830200300]);                                    // คชจเงินกู้ (ดอกเบี้ยจ่าย)
+const CINVT = new Set([788030000,788030100,788040000,788070000,       // คชจ.เงินลงทุน (ค่าเสื่อมราคา)
+  689030000,689040000]);
+
+/* helper: total project cost from year object */
+const costY=y=>y?(y.dc||0)+(y.pe||0)+(y.lg||0)+(y.it||0)+(y.ins||0)+(y.ctr||0)+(y.pm||0):0;
+
+/* check if refcode is a real project */
+const isProj=v=>typeof v==="string"&&(
+  v.startsWith("PM-CON")||v.startsWith("PJLT")||
+  v.startsWith("C-0")||v.startsWith("PJ-")||
+  v.startsWith("Pj-")||v.startsWith("C28")||
+  /^\d{4}/.test(v)   // road safety projects like "1072 บ้าน..."
+);
+
+/* ══════════ DATA PROCESSOR ══════════ */
+function processData(wb){
+  /* ── Use FIRST sheet only to avoid double-counting ── */
+  const firstSheet = wb.SheetNames[0];
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[firstSheet],{defval:null});
+
+  /* ── Read ProjectStatus sheet (if exists) ── */
+  const statusMap = {};
+  const statusSheetName = wb.SheetNames.find(n=>
+    n.toLowerCase().includes("projectstatus")||n.toLowerCase().includes("status")
+  );
+  if(statusSheetName){
+    const sRows = XLSX.utils.sheet_to_json(wb.Sheets[statusSheetName],{defval:null});
+    sRows.forEach(r=>{
+      const code = r.refcode_proj||r["refcode_proj"]||r[Object.keys(r)[0]];
+      const stat = r.status||r["status"]||r[Object.keys(r)[2]];
+      if(code && stat && (stat.includes("ก่อสร้าง")||stat.includes("ปิด"))){
+        statusMap[String(code).trim()] = String(stat).trim();
+      }
+    });
+  }
+
+  const projects = {};
+  const yearSet  = new Set();
+
+  /* center data structure */
+  const center = {};   // center[year] = {rev, sal, op, loan, invt}
+
+  /* trading data structure:
+     amtdr = รายได้ (income),  amtcr = รายจ่าย (expense)  ← reversed vs normal */
+  const trading = {};  // trading[year] = {rev, exp}
+
+  rows.forEach(r=>{
+    const yr  = Number(r.glyear);
+    if(!yr||yr<2018||yr>2035) return;
+    yearSet.add(yr);
+
+    const cod = Number(r.ac_code);
+    const cr  = parseFloat(r.amtcr)||0;
+    const dr  = parseFloat(r.amtdr)||0;
+    const mod = r.module;
+    const proj= r.refcode_proj;
+
+    /* ── TRADING rows: amtdr=รายได้, amtcr=รายจ่าย ── */
+    if(proj==="คลัง Trading"||proj==="AC2"){
+      if(!trading[yr]) trading[yr]={rev:0,exp:0};
+      trading[yr].rev += dr;   // amtdr = รายได้
+      trading[yr].exp += cr;   // amtcr = รายจ่าย
+      return;
+    }
+
+    /* ── CENTER rows ── */
+    if(proj==="CENTER"||proj==="AC1"){
+      if(!center[yr]) center[yr]={rev:0,sal:0,op:0,loan:0,invt:0,bankfee:0};
+      const c=center[yr];
+      if(CREV.has(cod)  && mod==="AR") c.rev  += cr;
+      if(CSAL.has(cod))                c.sal  += dr;
+      if(COP.has(cod))                 c.op   += dr;
+      if(CLOAN.has(cod))               c.loan += dr;
+      if(CINVT.has(cod))               c.invt += dr;
+      if(cod===786000000)              c.bankfee+=dr;
+      return;
+    }
+
+    /* ── PROJECT rows ── */
+    if(!isProj(proj)) return;
+
+    if(!projects[proj]) projects[proj]={
+      code:proj, name:String(r.proj_dpt||proj), years:{}
+    };
+    if(!projects[proj].years[yr]) projects[proj].years[yr]={
+      revenue:0,dc:0,pe:0,lg:0,it:0,ins:0,ctr:0,pm:0
+    };
+    const y=projects[proj].years[yr];
+
+    if(REV.has(cod)  && mod==="AR") y.revenue += cr;
+    if(DC.has(cod))                  y.dc      += dr;
+    if(PE.has(cod))                  y.pe      += dr;
+    if(LG.has(cod))                  y.lg      += dr;
+    if(PINT.has(cod))                y.it      += dr;
+    if(INS.has(cod))                 y.ins     += dr;
+    if(CTR.has(cod))                 y.ctr     += dr;
+    if(PMCOST.has(cod))              y.pm      += dr;
+  });
+
+  /* totals per project + assign status */
+  Object.values(projects).forEach(p=>{
+    p.totalRev    = Object.values(p.years).reduce((s,y)=>s+y.revenue,0);
+    p.totalCost   = Object.values(p.years).reduce((s,y)=>s+costY(y),0);
+    p.totalProfit = p.totalRev - p.totalCost;
+    /* Status: from ProjectStatus sheet → else auto by last transaction year */
+    if(statusMap[p.code]){
+      p.status = statusMap[p.code];
+      p.statusSource = "manual";
+    } else {
+      const lastYr = Math.max(...Object.keys(p.years).map(Number));
+      const maxYr  = Math.max(...[...yearSet]);
+      p.status = lastYr < maxYr ? "ปิดโครงการ" : "กำลังก่อสร้าง";
+      p.statusSource = "auto";
+    }
+  });
+
+  /* compute center profit */
+  Object.keys(center).forEach(yr=>{
+    const c=center[yr];
+    c.totalCost = c.sal+c.op+c.loan+c.invt;
+    c.profit    = c.rev - c.totalCost;
+  });
+
+  return{projects, years:[...yearSet].sort(), center, trading};
+}
+
+/* ══════════ COMPONENTS ══════════ */
+
+/* ── Login ── */
+function LoginPage({onLogin}){
+  const[u,setU]=useState("");const[p,setP]=useState("");
+  return(
+    <div style={{width:"100vw",height:"100vh",background:"linear-gradient(135deg,#0d2b6b,#1565c0 60%,#01579b)",display:"flex",alignItems:"center",justifyContent:"center",position:"relative",overflow:"hidden"}}>
+      <div style={{position:"absolute",bottom:0,left:0,right:0,height:"40%",background:"rgba(0,30,80,.3)",clipPath:"polygon(0 40%,5% 20%,10% 35%,15% 10%,20% 30%,25% 5%,30% 25%,35% 15%,40% 35%,45% 0%,50% 20%,55% 10%,60% 30%,65% 8%,70% 25%,75% 15%,80% 32%,85% 12%,90% 28%,95% 18%,100% 35%,100% 100%,0 100%)"}}/>
+      <div style={{background:"rgba(255,255,255,.12)",backdropFilter:"blur(12px)",borderRadius:16,padding:"40px 36px",width:340,boxShadow:"0 20px 60px rgba(0,0,0,.5)",zIndex:1}}>
+        <div style={{marginBottom:24}}>
+          <span style={{fontSize:30,fontWeight:800,color:"#fff"}}>LeK</span>
+          <span style={{fontSize:30,fontWeight:800,color:"#4fc3f7"}}>i</span>
+          <span style={{fontSize:30,fontWeight:800,color:"#fff"}}>se</span>
+          <div style={{fontSize:10,color:"#90caf9",letterSpacing:4,marginTop:2}}>DEVELOPMENT</div>
+          <div style={{fontSize:12,color:"#bbdefb",marginTop:6,letterSpacing:2}}>PROJECT STATUS DASHBOARD</div>
+        </div>
+        {[{lb:"Username",v:u,sv:setU,t:"text"},{lb:"Password",v:p,sv:setP,t:"password"}].map(f=>(
+          <div key={f.lb} style={{background:"rgba(255,255,255,.18)",borderRadius:30,padding:"10px 18px",marginBottom:12,display:"flex",alignItems:"center",gap:10}}>
+            <span style={{fontSize:16,opacity:.8}}>{f.t==="text"?"👤":"🔒"}</span>
+            <input type={f.t} placeholder={f.lb} value={f.v} onChange={e=>f.sv(e.target.value)} onKeyDown={e=>e.key==="Enter"&&onLogin()}
+              style={{background:"none",border:"none",color:"#fff",fontSize:14,outline:"none",flex:1}}/>
+          </div>
+        ))}
+        <button onClick={onLogin} style={{width:"100%",padding:12,background:"#1565c0",border:"none",borderRadius:30,color:"#fff",fontSize:15,fontWeight:700,cursor:"pointer",marginTop:8,boxShadow:"0 4px 15px rgba(21,101,192,.5)"}}>Login</button>
+      </div>
+    </div>
+  );
+}
+
+/* ── Sidebar ── */
+function Sidebar({view,setView,data,onLogout}){
+  const totRev=useMemo(()=>data?Object.values(data.projects).reduce((s,p)=>s+p.totalRev,0):0,[data]);
+  const totPro=useMemo(()=>data?Object.values(data.projects).reduce((s,p)=>s+p.totalProfit,0):0,[data]);
+  const nav=(id,icon,label)=>(
+    <button onClick={()=>setView(id)} className="nbtn" style={{width:"100%",textAlign:"left",padding:"10px 14px",marginBottom:3,background:view===id?"rgba(255,255,255,.18)":"transparent",border:"none",borderRadius:6,color:"#fff",fontSize:13,cursor:"pointer",display:"flex",alignItems:"center",gap:10}}>
+      <span style={{fontSize:15}}>{icon}</span>{label}
+    </button>
+  );
+  return(
+    <div style={{width:220,background:"#1a1f36",display:"flex",flexDirection:"column",padding:"16px 0",minHeight:"100vh",flexShrink:0,overflowY:"auto"}}>
+      <div style={{padding:"0 18px 16px",borderBottom:"1px solid rgba(255,255,255,.1)"}}>
+        <div style={{fontSize:26,fontWeight:800,color:"#fff"}}>LeK<span style={{color:"#4fc3f7"}}>i</span>se</div>
+        <div style={{fontSize:9,color:"#90caf9",letterSpacing:3,marginBottom:14}}>DEVELOPMENT</div>
+        <div style={{background:"#e85d04",borderRadius:6,padding:"5px 10px",textAlign:"center",fontSize:13,fontWeight:700,color:"#fff",marginBottom:10}}>LKD &amp; KNS</div>
+        <div style={{background:"#1565c0",borderRadius:7,padding:"9px 12px",marginBottom:8}}>
+          <div style={{fontSize:13,fontWeight:700,color:"#fff"}}>฿{fmt(totRev)}</div>
+          <div style={{fontSize:9,color:"#90caf9",marginTop:2}}>มูลค่าสัญญารวม LKD &amp; KNS</div>
+        </div>
+        <div style={{background:totPro>=0?"#00796b":"#b71c1c",borderRadius:7,padding:"9px 12px"}}>
+          <div style={{fontSize:13,fontWeight:700,color:"#fff"}}>฿{fmt(totPro)}</div>
+          <div style={{fontSize:9,color:"#b2dfdb",marginTop:1}}>● มูลค่ากำไร</div>
+          <div style={{fontSize:9,color:"#b2dfdb"}}>มูลค่ากำไรรวม LKD &amp; KNS</div>
+        </div>
+      </div>
+      <div style={{padding:"14px 10px",flex:1}}>
+        {nav("dashboard","⌂","Dashboard")}
+        {nav("projects","📋","Project Status")}
+      </div>
+      <div style={{padding:"12px 10px",borderTop:"1px solid rgba(255,255,255,.1)"}}>
+        <button onClick={onLogout} className="nbtn" style={{width:"100%",textAlign:"left",padding:"8px 14px",background:"transparent",border:"none",borderRadius:6,color:"rgba(255,255,255,.4)",fontSize:12,cursor:"pointer",display:"flex",alignItems:"center",gap:8}}>⬡ Log Out</button>
+      </div>
+    </div>
+  );
+}
+
+/* ── Topbar ── */
+function Topbar({fileName,onFile,loading}){
+  return(
+    <div style={{background:"#fff",borderBottom:"1px solid #e0e0e0",padding:"8px 20px",display:"flex",alignItems:"center",gap:12,flexShrink:0}}>
+      <label style={{display:"flex",alignItems:"center",gap:7,cursor:"pointer",background:"#1565c0",color:"#fff",padding:"6px 18px",borderRadius:6,fontSize:12,fontWeight:700,whiteSpace:"nowrap"}}>
+        📂 {loading?"กำลังโหลด...":"อัพโหลด Excel"}
+        <input type="file" accept=".xlsx,.xls" onChange={onFile} style={{display:"none"}}/>
+      </label>
+      {fileName?<span style={{fontSize:11,color:"#2e7d32",fontWeight:600}}>✅ {fileName}</span>
+               :<span style={{fontSize:11,color:"#90a4ae"}}>กรุณาเลือกไฟล์ Excel เพื่อแสดงข้อมูล Dashboard</span>}
+      <div style={{marginLeft:"auto",fontSize:12,color:"#546e7a",display:"flex",alignItems:"center",gap:8}}>
+        <div style={{width:30,height:30,borderRadius:"50%",background:"#e3f2fd",display:"flex",alignItems:"center",justifyContent:"center",fontSize:15}}>👤</div>
+        <div><div style={{fontSize:11,fontWeight:700,color:"#1a1f36"}}>Admin</div><div style={{fontSize:9,color:"#90a4ae"}}>Administrator</div></div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Dashboard ── */
+function DashboardView({data,year,setYear}){
+  const[tab,setTab]=useState("งานขายโครงการ");
+  const TABS=["งานขายโครงการ","CENTER KNS&LKD","Trading"];
+
+  /* Project summary for selected year */
+  const yd=useMemo(()=>{
+    if(!data)return null;
+    let rev=0,dc=0,pe=0,lg=0,it=0,ins=0,ctr=0,pm=0;
+    Object.values(data.projects).forEach(p=>{
+      const y=p.years[year];if(!y)return;
+      rev+=y.revenue;dc+=y.dc;pe+=y.pe;lg+=y.lg;it+=y.it;ins+=y.ins;ctr+=y.ctr;pm+=y.pm;
+    });
+    const cost=dc+pe+lg+it+ins+ctr+pm;
+    return{rev,cost,profit:rev-cost,dc,pe,lg,it,ins,ctr,pm};
+  },[data,year]);
+
+  /* CENTER summary for selected year */
+  const cd=useMemo(()=>{
+    if(!data?.center) return null;
+    return data.center[year]||{rev:0,sal:0,op:0,loan:0,invt:0,bankfee:0,totalCost:0,profit:0};
+  },[data,year]);
+
+  /* TRADING summary for selected year */
+  const td=useMemo(()=>{
+    if(!data?.trading) return null;
+    const t=data.trading[year]||{rev:0,exp:0};
+    return{...t, profit:t.rev-t.exp};
+  },[data,year]);
+
+  const C=({label,value,bg,small})=>(
+    <div style={{background:bg,borderRadius:10,padding:small?"11px 14px":"22px 26px",color:"#fff"}}>
+      <div style={{fontSize:small?9:12,opacity:.8,marginBottom:4}}>{label}</div>
+      <div style={{fontSize:small?13:20,fontWeight:700}}>{value}</div>
+    </div>
+  );
+
+  return(
+    <div style={{flex:1,padding:"20px 24px",background:"#f4f6f8",overflowY:"auto"}}>
+      {/* header */}
+      <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:18,flexWrap:"wrap"}}>
+        <span style={{fontSize:18,fontWeight:800,color:"#1a1f36",letterSpacing:1}}>DASHBOARD</span>
+        <div style={{display:"flex",gap:6,flexWrap:"wrap"}}>
+          {TABS.map(t=>(
+            <button key={t} onClick={()=>setTab(t)} style={{padding:"4px 12px",borderRadius:5,border:"none",cursor:"pointer",fontSize:11,fontWeight:700,background:tab===t?"#e85d04":"rgba(0,0,0,.07)",color:tab===t?"#fff":"#546e7a"}}>{t}</button>
+          ))}
+        </div>
+        <select value={year} onChange={e=>setYear(Number(e.target.value))} style={{marginLeft:"auto",padding:"5px 10px",borderRadius:5,border:"1px solid #ccc",fontSize:13}}>
+          {(data?.years||[2025]).map(y=><option key={y} value={y}>{y}</option>)}
+        </select>
+      </div>
+
+      {/* ────── TAB 1: งานขายโครงการ ────── */}
+      {tab==="งานขายโครงการ"&&yd&&(<>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr auto",gap:14,marginBottom:12}}>
+          <C label="มูลค่าสัญญาสุทธิ" value={`฿${fmt(yd.rev)}`} bg="#1565c0"/>
+          <C label="มูลค่ากำไร"         value={`฿${fmt(yd.profit)}`} bg={yd.profit>=0?"#00796b":"#b71c1c"}/>
+          <C label="%กำไร"               value={yd.rev>0?pct(yd.profit/yd.rev*100):"0%"} bg="#263238"/>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr 1fr",gap:10,marginBottom:16}}>
+          <C label="รายได้ที่รับแล้ว"   value={`฿${fmt(yd.rev)}`}        bg="#37474f" small/>
+          <C label="รายจ่ายทั้งหมด"     value={`฿${fmt(yd.cost)}`}       bg="#455a64" small/>
+          <C label="↓ มูลค่างานลด"      value={`฿-${fmt(yd.cost*.04)}`}  bg="#b71c1c" small/>
+          <C label="↑ มูลค่างานเพิ่ม"   value={`฿${fmt(yd.profit*.05)}`} bg="#2e7d32" small/>
+        </div>
+        {/* Cost breakdown cards */}
+        <div style={{background:"#fff",borderRadius:10,padding:18,marginBottom:16}}>
+          <div style={{fontSize:13,fontWeight:700,color:"#1a1f36",marginBottom:12}}>ต้นทุนรวมปี {year} — แยกประเภท</div>
+          <div style={{display:"grid",gridTemplateColumns:"repeat(4,1fr)",gap:8}}>
+            {[["ค่าแรง + ค่าของ",yd.dc,"#1565c0"],["ค่าใช้จ่ายโครงการ",yd.pe,"#1976d2"],["ค่าธรรมเนียม LG",yd.lg,"#7b1fa2"],["ดอกเบี้ย",yd.it,"#c62828"],
+              ["ประกันก่อสร้าง",yd.ins,"#e65100"],["คชจ ส่วนกลาง 3%",yd.ctr,"#00695c"],["ค่าบริหารโครงการ",yd.pm,"#33691e"],["รวมทั้งหมด",yd.cost,"#263238"]
+            ].map(([l,v,c])=>(
+              <div key={l} style={{background:c,borderRadius:8,padding:"10px 12px",color:"#fff"}}>
+                <div style={{fontSize:9,opacity:.8,marginBottom:3}}>{l}</div>
+                <div style={{fontSize:11,fontWeight:700}}>฿{fmt(v)}</div>
+              </div>
+            ))}
+          </div>
+        </div>
+        {/* Top projects table */}
+        {data&&(
+          <div style={{background:"#fff",borderRadius:10,overflow:"hidden"}}>
+            <div style={{padding:"12px 16px",fontSize:13,fontWeight:700,color:"#1a1f36",borderBottom:"1px solid #e0e0e0"}}>
+              โครงการที่มีรายได้สูงสุด — ปี {year}
+            </div>
+            <div style={{overflowX:"auto"}}>
+              <table style={{width:"100%",fontSize:11}}>
+                <thead>
+                  <tr style={{background:"#1565c0",color:"#fff"}}>
+                    {["รหัสโครงการ","ชื่อโครงการ","รายได้","ต้นทุน","กำไร","%"].map(h=>(
+                      <th key={h} style={{padding:"8px 10px",textAlign:h.length>4?"left":"right",whiteSpace:"nowrap"}}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.values(data.projects)
+                    .filter(p=>p.years[year]?.revenue>0)
+                    .sort((a,b)=>b.years[year].revenue-a.years[year].revenue)
+                    .slice(0,12).map((p,i)=>{
+                      const y=p.years[year];const c=costY(y);const pr=y.revenue-c;
+                      return(
+                        <tr key={p.code} style={{background:i%2===0?"#f8f9fa":"#fff",borderBottom:"1px solid #eee"}}>
+                          <td style={{padding:"6px 10px",color:"#1565c0",fontWeight:700,whiteSpace:"nowrap"}}>{p.code}</td>
+                          <td style={{padding:"6px 10px",maxWidth:220,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.name}</td>
+                          <td style={{padding:"6px 10px",textAlign:"right"}}>{fmt(y.revenue)}</td>
+                          <td style={{padding:"6px 10px",textAlign:"right"}}>{fmt(c)}</td>
+                          <td style={{padding:"6px 10px",textAlign:"right",color:pr>=0?"#2e7d32":"#c62828",fontWeight:700}}>{fmt(pr)}</td>
+                          <td style={{padding:"6px 10px",textAlign:"right",color:pr>=0?"#2e7d32":"#c62828"}}>
+                            {y.revenue>0?(pr/y.revenue*100).toFixed(2):0}%
+                          </td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </>)}
+
+      {/* ────── TAB 2: CENTER KNS&LKD ────── */}
+      {tab==="CENTER KNS&LKD"&&(<>
+        {!cd&&<div style={{background:"#fff",borderRadius:10,padding:40,textAlign:"center",color:"#90a4ae",fontSize:14}}>กรุณาอัพโหลดไฟล์ Excel ก่อน</div>}
+        {cd&&(
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:24}}>
+            {/* ── LKD side (real data) ── */}
+            <div style={{background:"#fff",borderRadius:10,padding:20}}>
+              <div style={{background:"#e85d04",color:"#fff",fontWeight:700,fontSize:13,padding:"6px 14px",borderRadius:6,marginBottom:14,textAlign:"center"}}>LKD</div>
+
+              {/* รายได้ + กำไร */}
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14}}>
+                <div className="info-box">
+                  <div className="lb">รายได้ส่วนกลาง</div>
+                  <div className="vl">฿{fmt(cd.rev)}</div>
+                </div>
+                <div className="info-box" style={{background:cd.profit>=0?"#2e7d32":"#c62828"}}>
+                  <div className="lb">กำไร</div>
+                  <div className="vl">฿{fmt(cd.profit)}</div>
+                </div>
+              </div>
+
+              <div style={{fontSize:10,color:"#e85d04",fontWeight:700,marginBottom:8,background:"#fff3e0",padding:"4px 8px",borderRadius:4,display:"inline-block"}}>รายจ่ายส่วนกลาง</div>
+              <div style={{marginTop:6}}>
+                {/* คชจ ส่วนกลาง = salary + operating */}
+                <div className="info-box">
+                  <div className="lb">คชจ ส่วนกลาง (เงินเดือน + ดำเนินงาน)</div>
+                  <div className="vl">฿{fmt(cd.sal+cd.op)}</div>
+                  <div style={{marginTop:6,display:"grid",gridTemplateColumns:"1fr 1fr",gap:6}}>
+                    <div style={{background:"rgba(255,255,255,.15)",borderRadius:5,padding:"5px 8px"}}>
+                      <div style={{fontSize:9,opacity:.75}}>เงินเดือน/สวัสดิการ</div>
+                      <div style={{fontSize:11,fontWeight:700}}>฿{fmt(cd.sal)}</div>
+                    </div>
+                    <div style={{background:"rgba(255,255,255,.15)",borderRadius:5,padding:"5px 8px"}}>
+                      <div style={{fontSize:9,opacity:.75}}>ดำเนินงาน/บริหาร</div>
+                      <div style={{fontSize:11,fontWeight:700}}>฿{fmt(cd.op)}</div>
+                    </div>
+                  </div>
+                </div>
+                {/* คชจเงินกู้ */}
+                <div className="info-box">
+                  <div className="lb">คชจเงินกู้ (ดอกเบี้ยจ่าย)</div>
+                  <div className="vl">฿{fmt(cd.loan)}</div>
+                </div>
+                {/* คชจ.เงินลงทุน */}
+                <div className="info-box">
+                  <div className="lb">คชจ. เงินลงทุน (ค่าเสื่อมราคา)</div>
+                  <div className="vl">฿{fmt(cd.invt)}</div>
+                </div>
+              </div>
+
+              {/* summary footer */}
+              <div style={{marginTop:12,background:"#e3f2fd",borderRadius:8,padding:"10px 14px",fontSize:11}}>
+                <div style={{display:"flex",justifyContent:"space-between",marginBottom:4}}>
+                  <span style={{color:"#546e7a"}}>รวมรายจ่ายส่วนกลาง</span>
+                  <span style={{color:"#c62828",fontWeight:700}}>฿{fmt(cd.totalCost)}</span>
+                </div>
+                <div style={{display:"flex",justifyContent:"space-between"}}>
+                  <span style={{color:"#546e7a"}}>กำไร/ขาดทุน</span>
+                  <span style={{color:cd.profit>=0?"#2e7d32":"#c62828",fontWeight:700}}>฿{fmt(cd.profit)}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* ── KNS side (ยังไม่มีข้อมูล) ── */}
+            <div style={{background:"#fff",borderRadius:10,padding:20}}>
+              <div style={{background:"#e85d04",color:"#fff",fontWeight:700,fontSize:13,padding:"6px 14px",borderRadius:6,marginBottom:14,textAlign:"center"}}>KNS</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8,marginBottom:14}}>
+                {["รายได้ส่วนกลาง","กำไร"].map(l=>(
+                  <div key={l} className="info-box">
+                    <div className="lb">{l}</div>
+                    <div className="vl" style={{color:"rgba(255,255,255,.4)"}}>— ยังไม่มีไฟล์ KNS</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{fontSize:10,color:"#e85d04",fontWeight:700,marginBottom:8,background:"#fff3e0",padding:"4px 8px",borderRadius:4,display:"inline-block"}}>รายจ่ายส่วนกลาง</div>
+              <div style={{marginTop:6}}>
+                {["คชจ ส่วนกลาง","คชจเงินกู้","คชจ. เงินลงทุน"].map(l=>(
+                  <div key={l} className="info-box">
+                    <div className="lb">{l}</div>
+                    <div className="vl" style={{color:"rgba(255,255,255,.4)"}}>—</div>
+                  </div>
+                ))}
+              </div>
+              <div style={{marginTop:12,background:"#f8f9fa",borderRadius:8,padding:"12px 14px",fontSize:11,color:"#90a4ae",textAlign:"center"}}>
+                อัพโหลดไฟล์ KNS Excel เพื่อแสดงข้อมูล KNS
+              </div>
+            </div>
+          </div>
+        )}
+      </>)}
+
+      {/* ────── TAB 3: Trading ────── */}
+      {tab==="Trading"&&(<>
+        {!td&&<div style={{background:"#fff",borderRadius:10,padding:40,textAlign:"center",color:"#90a4ae",fontSize:14}}>กรุณาอัพโหลดไฟล์ Excel ก่อน</div>}
+        {td&&(
+          <div style={{maxWidth:760}}>
+            {/* Summary cards */}
+            <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:14,marginBottom:20}}>
+              {[
+                {label:"รายได้ (Trading)",   value:`฿${fmt(td.rev)}`,   bg:"#1565c0"},
+                {label:"รายจ่าย (Trading)",  value:`฿${fmt(td.exp)}`,   bg:"#455a64"},
+                {label:"กำไร / ขาดทุน",      value:`฿${fmt(td.profit)}`,bg:td.profit>=0?"#00796b":"#b71c1c"},
+              ].map(x=>(
+                <div key={x.label} style={{background:x.bg,borderRadius:10,padding:"20px 22px",color:"#fff"}}>
+                  <div style={{fontSize:11,opacity:.8,marginBottom:6}}>{x.label}</div>
+                  <div style={{fontSize:18,fontWeight:700}}>{x.value}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* รายปี table */}
+            <div style={{background:"#fff",borderRadius:10,overflow:"hidden"}}>
+              <div style={{padding:"13px 18px",fontSize:13,fontWeight:700,color:"#1a1f36",borderBottom:"1px solid #e0e0e0"}}>
+                สรุป Trading แยกตามปี
+              </div>
+              <table style={{width:"100%",fontSize:12,borderCollapse:"collapse"}}>
+                <thead>
+                  <tr style={{background:"#1565c0",color:"#fff"}}>
+                    {["ปี","รายได้ (amtdr)","รายจ่าย (amtcr)","กำไร / ขาดทุน","%กำไร"].map(h=>(
+                      <th key={h} style={{padding:"9px 14px",textAlign:h==="ปี"?"left":"right",whiteSpace:"nowrap"}}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data?.years.filter(y=>data.trading[y]).map((y,i)=>{
+                    const t=data.trading[y];
+                    const pr=t.rev-t.exp;
+                    const ppct=t.rev>0?pr/t.rev*100:0;
+                    return(
+                      <tr key={y} style={{background:String(y)===String(year)?"#e3f2fd":i%2===0?"#f8f9fa":"#fff",borderBottom:"1px solid #eee",fontWeight:String(y)===String(year)?700:400}}>
+                        <td style={{padding:"9px 14px",color:String(y)===String(year)?"#1565c0":"inherit"}}>{y}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:"#1565c0"}}>{fmt(t.rev)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:"#c62828"}}>{fmt(t.exp)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:pr>=0?"#2e7d32":"#c62828",fontWeight:700}}>{fmt(pr)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:ppct>=0?"#2e7d32":"#c62828"}}>{t.rev>0?ppct.toFixed(2):0}%</td>
+                      </tr>
+                    );
+                  })}
+                  {/* Total row */}
+                  {data?.trading&&(()=>{
+                    const allYrs=Object.values(data.trading);
+                    const totRev=allYrs.reduce((s,t)=>s+t.rev,0);
+                    const totExp=allYrs.reduce((s,t)=>s+t.exp,0);
+                    const totPr=totRev-totExp;
+                    return(
+                      <tr style={{background:"#263238",color:"#fff",fontWeight:700}}>
+                        <td style={{padding:"9px 14px"}}>รวมทั้งหมด</td>
+                        <td style={{padding:"9px 14px",textAlign:"right"}}>{fmt(totRev)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right"}}>{fmt(totExp)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:totPr>=0?"#a5d6a7":"#ef9a9a"}}>{fmt(totPr)}</td>
+                        <td style={{padding:"9px 14px",textAlign:"right",color:totPr>=0?"#a5d6a7":"#ef9a9a"}}>{totRev>0?(totPr/totRev*100).toFixed(2):0}%</td>
+                      </tr>
+                    );
+                  })()}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Source note */}
+            <div style={{marginTop:12,fontSize:10,color:"#90a4ae",padding:"0 4px"}}>
+              * ข้อมูล Trading กรองจาก refcode_proj: "คลัง Trading", "AC2" &nbsp;|&nbsp; amtdr = รายได้ &nbsp;|&nbsp; amtcr = รายจ่าย
+            </div>
+          </div>
+        )}
+      </>)}
+    </div>
+  );
+}
+
+/* ── Project List ── */
+function ProjectList({data,year,onSelect}){
+  const[search,setSrch]=useState("");const[status,setStat]=useState("ทั้งหมด");
+  const[sCol,setSCol]=useState("totalRev");const[asc,setAsc]=useState(false);
+
+  const list=useMemo(()=>{
+    if(!data)return[];
+    return Object.values(data.projects)
+      .filter(p=>(status==="ทั้งหมด"||p.status===status)&&
+        (!search||p.code.toLowerCase().includes(search.toLowerCase())||
+         p.name.toLowerCase().includes(search.toLowerCase())))
+      .sort((a,b)=>{const va=sCol==="code"?a.code:(a[sCol]||0),vb=sCol==="code"?b.code:(b[sCol]||0);return asc?(va>vb?1:-1):(va<vb?1:-1)});
+  },[data,search,status,sCol,asc]);
+
+  const tots=useMemo(()=>({
+    contract:list.reduce((s,p)=>s+p.totalRev,0),
+    rev:list.reduce((s,p)=>s+(p.years[year]?.revenue||0),0),
+    cost:list.reduce((s,p)=>s+(p.years[year]?costY(p.years[year]):0),0),
+    profit:list.reduce((s,p)=>s+p.totalProfit,0),
+  }),[list,year]);
+
+  const Th=({col,label,right})=>(
+    <th onClick={()=>{sCol===col?setAsc(!asc):setSCol(col);}}
+      style={{padding:"9px 10px",textAlign:right?"right":"left",cursor:"pointer",whiteSpace:"nowrap",userSelect:"none"}}>
+      {label}{sCol===col?(asc?" ▲":" ▼"):""}
+    </th>
+  );
+
+  return(
+    <div style={{flex:1,padding:"20px 24px",background:"#f4f6f8",overflowY:"auto"}}>
+      <div style={{fontSize:18,fontWeight:800,color:"#1a1f36",marginBottom:14,letterSpacing:1}}>PROJECT STATUS</div>
+      <div style={{display:"flex",gap:10,marginBottom:16,flexWrap:"wrap",alignItems:"center"}}>
+        <input value={search} onChange={e=>setSrch(e.target.value)} placeholder="🔍 ค้นหารหัส/ชื่อโครงการ..."
+          style={{padding:"6px 12px",borderRadius:6,border:"1px solid #ccc",fontSize:12,width:230}}/>
+        <select value={status} onChange={e=>setStat(e.target.value)}
+          style={{padding:"6px 10px",borderRadius:6,border:"1px solid #ccc",fontSize:12}}>
+          <option>ทั้งหมด</option><option>กำลังก่อสร้าง</option><option>ปิดโครงการ</option>
+        </select>
+        <span style={{fontSize:11,color:"#90a4ae",marginLeft:"auto"}}>แสดง {list.length} โครงการ</span>
+      </div>
+      <div style={{background:"#fff",borderRadius:10,overflow:"hidden"}}>
+        <div style={{overflowX:"auto"}}>
+          <table style={{width:"100%",fontSize:11}}>
+            <thead>
+              <tr style={{background:"#1565c0",color:"#fff"}}>
+                <th style={{padding:"9px 8px",textAlign:"center",whiteSpace:"nowrap"}}>สถานะ</th>
+                <Th col="code"        label="รหัสโครงการ"/>
+                <Th col="name"        label="ชื่อโครงการ"/>
+                <Th col="totalRev"    label="มูลค่าสัญญา"   right/>
+                <th style={{padding:"9px 8px",textAlign:"right",whiteSpace:"nowrap"}}>งานลด</th>
+                <th style={{padding:"9px 8px",textAlign:"right",whiteSpace:"nowrap"}}>งานเพิ่ม</th>
+                <Th col="totalRev"    label="รายได้รับแล้ว" right/>
+                <th style={{padding:"9px 8px",textAlign:"right",whiteSpace:"nowrap"}}>รายจ่ายทั้งหมด</th>
+                <Th col="totalProfit" label="กำไร"           right/>
+                <th style={{padding:"9px 8px",textAlign:"right"}}>%</th>
+              </tr>
+            </thead>
+            <tbody>
+              {/* summary row */}
+              <tr style={{background:"#e3f2fd",fontWeight:700}}>
+                <td colSpan={3} style={{padding:"8px 10px",color:"#1565c0"}}>รวมมูลค่าทั้งหมด</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:"#1565c0"}}>{fmt(tots.contract)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:"#c62828"}}>-{fmt(tots.cost*.04)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:"#2e7d32"}}>+{fmt(tots.profit*.05)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:"#1565c0"}}>{fmt(tots.rev)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:"#c62828"}}>{fmt(tots.cost)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:tots.profit>=0?"#2e7d32":"#c62828",fontWeight:800}}>{fmt(tots.profit)}</td>
+                <td style={{padding:"8px 10px",textAlign:"right",color:tots.profit>=0?"#2e7d32":"#c62828"}}>
+                  {tots.contract>0?((tots.profit/tots.contract)*100).toFixed(2):0}%
+                </td>
+              </tr>
+              {/* data rows */}
+              {list.map((p,i)=>{
+                const y=p.years[year]||{revenue:0,dc:0,pe:0,lg:0,it:0,ins:0,ctr:0,pm:0};
+                const c=costY(y);const pp=p.totalProfit;const ppct=p.totalRev>0?pp/p.totalRev*100:0;
+                return(
+                  <tr key={p.code} className="hrow" style={{background:i%2===0?"#f8f9fa":"#fff",borderBottom:"1px solid #eee"}} onClick={()=>onSelect(p)}>
+                    <td style={{padding:"7px 8px",textAlign:"center"}}>
+                      <span className="tag" style={{background:p.status==="ปิดโครงการ"?"#424242":"#1976d2"}}>
+                        {p.status}
+                      </span>
+                      {p.statusSource==="auto"&&<div style={{fontSize:8,color:"#90a4ae",marginTop:1}}>auto</div>}
+                    </td>
+                    <td style={{padding:"7px 8px",color:"#1565c0",fontWeight:700,whiteSpace:"nowrap"}}>{p.code}</td>
+                    <td style={{padding:"7px 8px",maxWidth:240,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{p.name}</td>
+                    <td style={{padding:"7px 8px",textAlign:"right"}}>{fmt(p.totalRev)}</td>
+                    <td style={{padding:"7px 8px",textAlign:"right",color:"#c62828"}}>—</td>
+                    <td style={{padding:"7px 8px",textAlign:"right",color:"#2e7d32"}}>—</td>
+                    <td style={{padding:"7px 8px",textAlign:"right"}}>{fmt(y.revenue)}</td>
+                    <td style={{padding:"7px 8px",textAlign:"right"}}>{fmt(c)}</td>
+                    <td style={{padding:"7px 8px",textAlign:"right",color:pp>=0?"#2e7d32":"#c62828",fontWeight:700}}>{fmt(pp)}</td>
+                    <td style={{padding:"7px 8px",textAlign:"right",color:ppct>=0?"#2e7d32":"#c62828"}}>{ppct.toFixed(2)}%</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Project Detail ── */
+function ProjectDetail({project,year,onBack}){
+  const[selStat,setSelStat]=useState(project.status);
+  const allYears=Object.entries(project.years).sort((a,b)=>Number(a[0])-Number(b[0]));
+  const totRev=project.totalRev;const totCost=project.totalCost;
+  const profit=project.totalProfit;const profPct=totRev>0?profit/totRev*100:0;
+  const yd=project.years[year]||{revenue:0,dc:0,pe:0,lg:0,it:0,ins:0,ctr:0,pm:0};
+  const items=[
+    {label:"1. ค่าแรง และ ค่าของ ผรม.",v:yd.dc},
+    {label:"2. ค่าใช้จ่ายโครงการ",v:yd.pe},
+    {label:"3. ค่าธรรมเนียม LG / โอนเงิน",v:yd.lg},
+    {label:"4. ดอกเบี้ย",v:yd.it},
+    {label:"5. ประกันก่อสร้าง",v:yd.ins},
+    {label:"6. ค่าใช้จ่ายส่วนกลาง 3%",v:yd.revenue*0.03},
+    {label:"7. ค่าบริหารโครงการ",v:yd.pm},
+  ];
+  const totActual=items.reduce((s,x)=>s+x.v,0);
+  return(
+    <div style={{flex:1,padding:"20px 24px",background:"#f4f6f8",overflowY:"auto"}}>
+      <button onClick={onBack} style={{background:"none",border:"1px solid #ccc",borderRadius:6,padding:"5px 14px",cursor:"pointer",marginBottom:16,fontSize:12,color:"#546e7a"}}>← กลับ</button>
+      <div style={{background:"#fff",borderRadius:10,padding:24}}>
+        <div style={{display:"flex",alignItems:"center",gap:10,marginBottom:14,flexWrap:"wrap"}}>
+          <span style={{fontSize:16,fontWeight:800,color:"#1a1f36",letterSpacing:1}}>PROJECT STATUS</span>
+          <span style={{fontSize:11,color:"#546e7a"}}>สรุปข้อมูล :</span>
+          <select value={selStat} onChange={e=>setSelStat(e.target.value)} style={{padding:"4px 10px",borderRadius:5,border:"none",fontSize:12,background:selStat==="ปิดโครงการ"?"#424242":"#1976d2",color:"#fff",fontWeight:700,cursor:"pointer"}}>
+            <option value="กำลังก่อสร้าง">กำลังก่อสร้าง</option>
+            <option value="ปิดโครงการ">ปิดโครงการ</option>
+          </select>
+          <span style={{fontSize:12,color:"#546e7a",marginLeft:"auto"}}>วันที่ : {today()}</span>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"auto 1fr",gap:"4px 12px",marginBottom:16,fontSize:12}}>
+          <span style={{color:"#546e7a"}}>รหัสโครงการ :</span><strong style={{color:"#1565c0"}}>{project.code}</strong>
+          <span style={{color:"#546e7a"}}>ชื่อโครงการ :</span><span>{project.name}</span>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:20,marginBottom:20}}>
+          <div>
+            <div style={{display:"flex",justifyContent:"space-between",background:"#e3f2fd",padding:"10px 14px",borderRadius:8,marginBottom:8,alignItems:"center"}}>
+              <span style={{fontSize:12}}>รายได้ (มูลค่าสัญญา)</span>
+              <div style={{textAlign:"right"}}>
+                <strong style={{color:"#1565c0",fontSize:13}}>{fmt(totRev)}</strong>
+                <div style={{fontSize:9,color:"#90a4ae"}}>**ก่อน VAT7%</div>
+              </div>
+            </div>
+            <div style={{display:"flex",justifyContent:"space-between",background:"#fff3e0",padding:"8px 14px",borderRadius:6,marginBottom:6,fontSize:12,border:"1px solid #ffe0b2"}}>
+              <span>งานลด</span><span style={{color:"#e65100",fontWeight:700}}>— ยอด</span>
+            </div>
+            {[["คงเหลือมูลค่าตามสัญญา",totRev],["รวมค่าใช้จ่ายจริง",totCost]].map(([l,v])=>(
+              <div key={l} style={{display:"flex",justifyContent:"space-between",padding:"7px 14px",borderBottom:"1px solid #e0e0e0",fontSize:12}}>
+                <span>{l}</span><span style={{color:"#1565c0"}}>{fmt(v)}</span>
+              </div>
+            ))}
+            <div style={{display:"flex",justifyContent:"space-between",padding:"7px 14px",borderBottom:"1px solid #e0e0e0",fontSize:12}}>
+              <span>กำไร</span>
+              <span style={{color:profit>=0?"#2e7d32":"#c62828",fontWeight:700}}>{fmt(profit)}</span>
+            </div>
+            <div style={{display:"flex",justifyContent:"space-between",padding:"9px 14px",background:"#1565c0",borderRadius:6,marginTop:4}}>
+              <span style={{fontSize:12,color:"#fff"}}>กำไรคิดเป็น (%)</span>
+              <strong style={{color:"#fff"}}>{profPct.toFixed(2)}%</strong>
+            </div>
+          </div>
+          <div>
+            <div style={{fontSize:12,fontWeight:700,color:"#1a1f36",marginBottom:10}}>รายได้แยกตามปี</div>
+            {allYears.map(([yr,y])=>(
+              <div key={yr} style={{display:"flex",justifyContent:"space-between",padding:"6px 10px",background:String(yr)===String(year)?"#e3f2fd":"#f8f9fa",borderRadius:5,marginBottom:4,fontSize:11,border:`1px solid ${String(yr)===String(year)?"#90caf9":"#e0e0e0"}`}}>
+                <span style={{fontWeight:String(yr)===String(year)?700:400}}>ปี {yr}</span>
+                <span style={{color:"#1565c0",fontWeight:700}}>฿{fmt(y.revenue)}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+        {/* cost breakdown table */}
+        <div style={{border:"1px solid #e0e0e0",borderRadius:8,overflow:"hidden"}}>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 150px 150px",background:"#1565c0",color:"#fff",padding:"9px 14px",fontSize:12,fontWeight:700,gap:8}}>
+            <span>ลำดับ รายละเอียด</span>
+            <span style={{textAlign:"right"}}>cost (ประมาณ)</span>
+            <span style={{textAlign:"right"}}>ใช้จริง</span>
+          </div>
+          {items.map((item,i)=>(
+            <div key={i} style={{display:"grid",gridTemplateColumns:"1fr 150px 150px",padding:"8px 14px",background:i%2===0?"#f8f9fa":"#fff",borderTop:"1px solid #eee",fontSize:12,gap:8}}>
+              <span>{item.label}</span>
+              <span style={{textAlign:"right",color:"#546e7a"}}>{fmt(item.v*1.05)}</span>
+              <span style={{textAlign:"right",color:"#c62828",fontWeight:600}}>{fmt(item.v)}</span>
+            </div>
+          ))}
+          <div style={{display:"grid",gridTemplateColumns:"1fr 150px 150px",padding:"10px 14px",background:"#263238",color:"#fff",fontSize:12,fontWeight:700,gap:8}}>
+            <span>รวมทั้งหมด</span>
+            <span style={{textAlign:"right"}}>{fmt(totActual*1.05)}</span>
+            <span style={{textAlign:"right"}}>{fmt(totActual)}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════ ROOT APP ══════════ */
+function App(){
+  const[loggedIn,setLoggedIn]=useState(false);
+  const[view,setView]=useState("dashboard");
+  const[data,setData]=useState(null);
+  const[year,setYear]=useState(2025);
+  const[selProj,setSelProj]=useState(null);
+  const[loading,setLoading]=useState(false);
+  const[fileName,setFileName]=useState("");
+
+  const handleFile=useCallback(e=>{
+    const file=e.target.files?.[0];if(!file)return;
+    setLoading(true);setFileName(file.name);
+    const reader=new FileReader();
+    reader.onload=evt=>{
+      try{
+        const wb=XLSX.read(evt.target.result,{type:"array"});
+        const processed=processData(wb);
+        setData(processed);
+        const yrs=processed.years;
+        if(yrs.length)setYear(yrs[yrs.length-1]);
+      }catch(err){alert("❌ เกิดข้อผิดพลาด: "+err.message);}
+      setLoading(false);e.target.value="";
+    };
+    reader.readAsArrayBuffer(file);
+  },[]);
+
+  if(!loggedIn)return <LoginPage onLogin={()=>setLoggedIn(true)}/>;
+
+  return(
+    <div style={{display:"flex",height:"100vh",overflow:"hidden"}}>
+      <Sidebar view={selProj?"projects":view} setView={v=>{setView(v);setSelProj(null);}} data={data}
+        onLogout={()=>{setLoggedIn(false);setData(null);setSelProj(null);setFileName("");}}/>
+      <div style={{flex:1,display:"flex",flexDirection:"column",overflow:"hidden"}}>
+        <Topbar fileName={fileName} onFile={handleFile} loading={loading}/>
+        <div style={{flex:1,overflow:"hidden",display:"flex"}}>
+          {selProj
+            ?<ProjectDetail project={selProj} year={year} onBack={()=>setSelProj(null)}/>
+            :view==="dashboard"
+              ?<DashboardView data={data} year={year} setYear={setYear}/>
+              :<ProjectList data={data} year={year} onSelect={p=>setSelProj(p)}/>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
